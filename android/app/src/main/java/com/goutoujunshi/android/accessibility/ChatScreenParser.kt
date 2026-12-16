@@ -8,22 +8,31 @@ import com.goutoujunshi.android.model.Speaker
 import com.goutoujunshi.android.model.SupportedApps
 
 /**
- * Generic geometry-based parser for mainstream Android chat apps
- * (WeChat, QQ, TIM, Soul, Tantan, Momo, Xiaohongshu, Douyin, etc.).
+ * Chat screen parser for WeChat, QQ, TIM, Soul, Tantan, Xiaohongshu, Douyin, etc.
  *
- * Uses screen bounding boxes instead of fragile obfuscated view IDs:
- * - Top bar (5%..14% height) -> chat partner name
- * - Middle area (14%..84% height) -> chat bubbles, left = OTHER, right = ME, center = SYSTEM/TIME
- * - Bottom EditText -> current draft input
+ * Strategy:
+ * 1. Extract partner name from the top bar and draft text from the bottom EditText.
+ * 2. Prefer locating the main scrollable chat message list (RecyclerView / ListView)
+ *    occupying the center of the screen so we ONLY read actual chat bubbles instead of
+ *    toolbars, tab bars, or unrelated widgets.
+ * 3. Never prune subtrees on `isVisibleToUser == false` (WeChat 8.0+ wrappers often
+ *    report false while inner message TextViews have valid on-screen bounds).
  */
 object ChatScreenParser {
 
     private val UI_NOISE_EXACT = setOf(
         "发送", "按住 说话", "按住说话", "语音", "表情", "更多功能按钮，已折叠",
-        "切换到键盘", "切换到按住说话", "返回", "聊天信息", "更多", "拍摄",
-        "相册", "视频通话", "位置", "红包", "转账", "文件", "名片", "收藏",
-        "微信", "通讯录", "发现", "我", "消息", "联系人", "动态", "频道",
-        "对方正在输入...", "对方正在输入", "正在输入...", "发消息", "加好友"
+        "更多功能按钮，已展开", "切换到键盘", "切换到按住说话", "切换到语音", "返回",
+        "聊天信息", "更多", "拍摄", "相册", "视频通话", "语音通话", "位置", "红包",
+        "转账", "文件", "名片", "收藏", "微信", "通讯录", "发现", "我", "消息",
+        "联系人", "动态", "频道", "对方正在输入...", "对方正在输入", "正在输入...",
+        "发消息", "加好友", "搜索", "群聊", "未读", "已读", "引用", "语音输入",
+        "图片", "视频", "音乐", "小程序", "直播", "购物", "看一看", "搜一搜",
+        "静音", "扬声器", "取消", "确定", "删除", "转发", "复制", "多选"
+    )
+
+    private val NOISE_CONTAINS = listOf(
+        "的头像", "头像", "更多功能按钮", "切换到", "返回按钮", "菜单按钮"
     )
 
     private val PURE_NUMBER_OR_BADGE = Regex("""^\d{1,3}\+?$""")
@@ -36,52 +45,99 @@ object ChatScreenParser {
         val text: String,
         val rect: Rect,
         val className: String,
-        val isEditable: Boolean
+        val isEditable: Boolean,
+        val isButton: Boolean,
+        val fromContentDesc: Boolean
     )
 
-    fun parse(
+    data class ParseDebugInfo(
+        val totalNodesVisited: Int,
+        val textNodesFound: Int,
+        val messageCount: Int,
+        val usedListContainer: Boolean
+    )
+
+    data class ParseOutput(
+        val snapshot: ChatSnapshot,
+        val debug: ParseDebugInfo
+    )
+
+    fun parseWithDebug(
         root: AccessibilityNodeInfo?,
         packageName: String,
         screenWidth: Int,
         screenHeight: Int
-    ): ChatSnapshot {
+    ): ParseOutput {
         val appName = SupportedApps.displayNameFor(packageName)
         if (root == null || screenWidth <= 0 || screenHeight <= 0) {
-            return ChatSnapshot(
-                packageName = packageName,
-                appName = appName,
-                partnerName = "",
-                messages = emptyList()
+            return ParseOutput(
+                snapshot = ChatSnapshot(
+                    packageName = packageName,
+                    appName = appName,
+                    partnerName = "",
+                    messages = emptyList()
+                ),
+                debug = ParseDebugInfo(0, 0, 0, false)
             )
         }
 
-        val collected = ArrayList<TextNode>(128)
-        collectNodes(root, collected, depth = 0)
+        // 1. Collect full-screen nodes for top bar partner name & bottom EditText
+        val fullNodes = ArrayList<TextNode>(256)
+        val visitedFull = IntArray(1)
+        collectNodes(root, fullNodes, visitedFull, screenWidth, screenHeight, depth = 0)
 
-        val topBarMinY = (screenHeight * 0.03f).toInt()
+        val topBarMinY = (screenHeight * 0.02f).toInt()
         val topBarMaxY = (screenHeight * 0.145f).toInt()
-        val contentMinY = (screenHeight * 0.135f).toInt()
-        val contentMaxY = (screenHeight * 0.855f).toInt()
 
-        // 1. Extract draft input from bottom EditText
-        val draftInput = collected
-            .filter { it.isEditable && it.rect.centerY() >= (screenHeight * 0.60f).toInt() }
+        val bottomEditNode = fullNodes
+            .filter { it.isEditable && it.rect.centerY() >= (screenHeight * 0.45f).toInt() }
             .maxByOrNull { it.rect.bottom }
-            ?.text
-            .orEmpty()
 
-        // 2. Extract chat partner name from top bar
-        val partnerName = extractPartnerName(collected, screenWidth, topBarMinY, topBarMaxY)
+        val draftInput = bottomEditNode?.text.orEmpty()
+        val partnerName = extractPartnerName(fullNodes, screenWidth, topBarMinY, topBarMaxY)
 
-        // 3. Extract chat bubbles in middle region
-        val rawBubbles = collected
+        // 2. Try to find the primary chat message list container (RecyclerView / ListView)
+        val chatListNode = findPrimaryChatList(root, screenWidth, screenHeight)
+        val usedListContainer = chatListNode != null
+
+        val bubbleSourceNodes: List<TextNode>
+        val contentMinY: Int
+        val contentMaxY: Int
+
+        if (chatListNode != null) {
+            val listRect = Rect()
+            runCatching { chatListNode.getBoundsInScreen(listRect) }
+            contentMinY = listRect.top.coerceAtLeast((screenHeight * 0.08f).toInt())
+            contentMaxY = if (bottomEditNode != null && bottomEditNode.rect.top > contentMinY + 80) {
+                listRect.bottom.coerceAtMost(bottomEditNode.rect.top - 4)
+            } else {
+                listRect.bottom.coerceAtMost((screenHeight * 0.89f).toInt())
+            }
+            val listNodes = ArrayList<TextNode>(160)
+            val listVisited = IntArray(1)
+            collectNodes(chatListNode, listNodes, listVisited, screenWidth, screenHeight, depth = 0)
+            bubbleSourceNodes = listNodes
+        } else {
+            contentMinY = (screenHeight * 0.13f).toInt()
+            contentMaxY = if (bottomEditNode != null && bottomEditNode.rect.top > contentMinY + 80) {
+                (bottomEditNode.rect.top - 4).coerceAtMost((screenHeight * 0.88f).toInt())
+            } else {
+                (screenHeight * 0.86f).toInt()
+            }
+            bubbleSourceNodes = fullNodes
+        }
+
+        // 3. Filter bubble text nodes strictly
+        val rawBubbles = bubbleSourceNodes
             .filter { node ->
                 !node.isEditable &&
+                    !node.isButton &&
                     node.rect.width() > 0 &&
                     node.rect.height() > 0 &&
-                    node.rect.top >= contentMinY &&
-                    node.rect.bottom <= contentMaxY &&
-                    isValidMessageText(node.text)
+                    node.rect.centerY() in contentMinY..contentMaxY &&
+                    // Filter out full-width thin divider/status banners
+                    !(node.rect.width() > screenWidth * 0.92f && node.rect.height() < 55) &&
+                    isValidMessageText(node.text, node.fromContentDesc)
             }
             .sortedWith(compareBy<TextNode>({ it.rect.top }, { it.rect.left }))
 
@@ -89,17 +145,15 @@ object ChatScreenParser {
         val seenKeys = HashSet<String>()
 
         for (node in rawBubbles) {
-            // Skip duplicate text at nearly the same vertical position
-            val dedupeKey = "${node.rect.top / 24}:${node.text}"
+            val dedupeKey = "${node.rect.top / 20}:${node.text}"
             if (!seenKeys.add(dedupeKey)) continue
 
             val speaker = classifySpeaker(node, screenWidth)
-            // Merge adjacent lines from the same speaker if they belong to the same bubble cluster
             val prev = messages.lastOrNull()
             if (prev != null &&
                 prev.speaker == speaker &&
                 speaker != Speaker.SYSTEM &&
-                kotlin.math.abs(node.rect.top - prev.topPx) < 75 &&
+                kotlin.math.abs(node.rect.top - prev.topPx) < 70 &&
                 !prev.text.endsWith(node.text)
             ) {
                 messages[messages.lastIndex] = prev.copy(
@@ -117,16 +171,74 @@ object ChatScreenParser {
             }
         }
 
-        // Keep the latest 20 messages to stay focused and fast
         val recent = if (messages.size > 20) messages.takeLast(20) else messages
-
-        return ChatSnapshot(
+        val snapshot = ChatSnapshot(
             packageName = packageName,
             appName = appName,
             partnerName = partnerName,
             messages = recent,
             draftInput = draftInput
         )
+        return ParseOutput(
+            snapshot = snapshot,
+            debug = ParseDebugInfo(
+                totalNodesVisited = visitedFull[0],
+                textNodesFound = bubbleSourceNodes.size,
+                messageCount = recent.size,
+                usedListContainer = usedListContainer
+            )
+        )
+    }
+
+    fun parse(
+        root: AccessibilityNodeInfo?,
+        packageName: String,
+        screenWidth: Int,
+        screenHeight: Int
+    ): ChatSnapshot = parseWithDebug(root, packageName, screenWidth, screenHeight).snapshot
+
+    /**
+     * Find the largest RecyclerView / ListView occupying the central chat region.
+     */
+    private fun findPrimaryChatList(
+        root: AccessibilityNodeInfo,
+        screenWidth: Int,
+        screenHeight: Int
+    ): AccessibilityNodeInfo? {
+        var bestNode: AccessibilityNodeInfo? = null
+        var bestArea = 0L
+
+        fun dfs(node: AccessibilityNodeInfo, depth: Int) {
+            if (depth > 35) return
+            val cls = runCatching { node.className?.toString().orEmpty() }.getOrDefault("")
+            val isList = cls.contains("RecyclerView", ignoreCase = true) ||
+                cls.contains("ListView", ignoreCase = true)
+
+            if (isList) {
+                val rect = Rect()
+                if (runCatching { node.getBoundsInScreen(rect); true }.getOrDefault(false)) {
+                    val w = rect.width().coerceAtLeast(0)
+                    val h = rect.height().coerceAtLeast(0)
+                    // Must be wide (>75% screen) and tall (>28% screen) to be the main chat list
+                    if (w >= screenWidth * 0.75f && h >= screenHeight * 0.28f) {
+                        val area = w.toLong() * h.toLong()
+                        if (area > bestArea) {
+                            bestArea = area
+                            bestNode = node
+                        }
+                    }
+                }
+            }
+
+            val count = runCatching { node.childCount }.getOrDefault(0)
+            for (i in 0 until count) {
+                val child = runCatching { node.getChild(i) }.getOrNull() ?: continue
+                dfs(child, depth + 1)
+            }
+        }
+
+        dfs(root, 0)
+        return bestNode
     }
 
     private fun extractPartnerName(
@@ -137,15 +249,15 @@ object ChatScreenParser {
     ): String {
         val candidates = nodes.filter { node ->
             !node.isEditable &&
-                node.rect.top >= minY &&
-                node.rect.bottom <= maxY &&
-                node.rect.centerX() in (screenWidth * 0.14f).toInt()..(screenWidth * 0.86f).toInt() &&
+                !node.fromContentDesc &&
+                node.rect.centerY() in minY..maxY &&
+                node.rect.centerX() in (screenWidth * 0.12f).toInt()..(screenWidth * 0.88f).toInt() &&
                 node.text.length in 1..28 &&
                 !UI_NOISE_EXACT.contains(node.text) &&
                 !PURE_NUMBER_OR_BADGE.matches(node.text) &&
-                !TIME_HINT_REGEX.matches(node.text)
+                !TIME_HINT_REGEX.matches(node.text) &&
+                NOISE_CONTAINS.none { node.text.contains(it) }
         }
-        // Prefer the title closest to horizontal center
         val best = candidates.minByOrNull { kotlin.math.abs(it.rect.centerX() - screenWidth / 2) }
         return best?.text
             ?.replace(TITLE_UNREAD_SUFFIX, "")
@@ -158,7 +270,8 @@ object ChatScreenParser {
         if (TIME_HINT_REGEX.matches(text) ||
             text.contains("撤回了一条消息") ||
             text.contains("拍了拍") ||
-            text.contains("以上是打招呼的内容")
+            text.contains("以上是打招呼的内容") ||
+            text.contains("你们已经是好友")
         ) {
             return Speaker.SYSTEM
         }
@@ -173,65 +286,84 @@ object ChatScreenParser {
             return Speaker.SYSTEM
         }
 
-        // Right-aligned bubbles belong to ME; left-aligned bubbles belong to OTHER.
-        // Wide multi-line bubbles have a slight right offset for ME (avatar on right) vs left offset for OTHER (avatar on left).
         val leftMargin = leftRatio
         val rightMargin = 1f - rightRatio
-        return if (rightMargin + 0.03f < leftMargin) {
+        return if (rightMargin + 0.025f < leftMargin) {
             Speaker.ME
         } else {
             Speaker.OTHER
         }
     }
 
-    private fun isValidMessageText(text: String): Boolean {
+    private fun isValidMessageText(text: String, fromContentDesc: Boolean): Boolean {
         if (text.isBlank()) return false
         if (UI_NOISE_EXACT.contains(text)) return false
         if (PURE_NUMBER_OR_BADGE.matches(text)) return false
+        if (NOISE_CONTAINS.any { text.contains(it) }) return false
         if (text.length == 1 && !text[0].isLetterOrDigit() && text[0].code < 128) return false
+        // Only accept contentDescription when it looks like a real message / sticker / voice note
+        if (fromContentDesc) {
+            val looksLikeMediaOrBubble = text.startsWith("[") ||
+                text.contains("语音") ||
+                text.contains("秒") ||
+                text.length >= 4
+            if (!looksLikeMediaOrBubble) return false
+        }
         return true
     }
 
     private fun collectNodes(
         node: AccessibilityNodeInfo,
         out: MutableList<TextNode>,
+        visitedCounter: IntArray,
+        screenWidth: Int,
+        screenHeight: Int,
         depth: Int
     ) {
-        if (depth > 30 || out.size > 400) return
-        if (!node.isVisibleToUser) return
+        if (depth > 60 || visitedCounter[0] > 2000 || out.size > 600) return
+        visitedCounter[0]++
 
-        val className = node.className?.toString().orEmpty()
-        val rawText = node.text?.toString()?.trim().orEmpty()
-        val contentDesc = node.contentDescription?.toString()?.trim().orEmpty()
-        val isEditable = node.isEditable || className.contains("EditText", ignoreCase = true)
+        val className = runCatching { node.className?.toString().orEmpty() }.getOrDefault("")
+        val rawText = runCatching { node.text?.toString()?.trim().orEmpty() }.getOrDefault("")
+        val contentDesc = runCatching { node.contentDescription?.toString()?.trim().orEmpty() }.getOrDefault("")
+        val isEditable = runCatching {
+            node.isEditable || className.contains("EditText", ignoreCase = true)
+        }.getOrDefault(false)
+        val isButton = className.endsWith(".Button") ||
+            className.endsWith(".ImageButton") ||
+            (className.endsWith(".ImageView") && rawText.isEmpty())
 
-        val candidateText = when {
-            rawText.isNotEmpty() -> rawText
-            // Some chat apps expose stickers/voice duration only in contentDescription
-            contentDesc.isNotEmpty() &&
-                (contentDesc.startsWith("[") || contentDesc.contains("语音") || contentDesc.contains("图片")) -> contentDesc
-            else -> ""
-        }
+        val useDesc = rawText.isEmpty() && contentDesc.isNotEmpty() && !isButton
+        val candidateText = if (rawText.isNotEmpty()) rawText else if (useDesc) contentDesc else ""
 
         if (candidateText.isNotEmpty() || isEditable) {
             val rect = Rect()
-            node.getBoundsInScreen(rect)
-            if (rect.width() > 0 && rect.height() > 0) {
+            val hasBounds = runCatching { node.getBoundsInScreen(rect); true }.getOrDefault(false)
+            val onScreen = hasBounds &&
+                rect.width() > 0 &&
+                rect.height() > 0 &&
+                rect.right > 0 &&
+                rect.left < screenWidth &&
+                rect.bottom > 0 &&
+                rect.top < screenHeight
+            if (onScreen) {
                 out.add(
                     TextNode(
                         text = candidateText,
                         rect = rect,
                         className = className,
-                        isEditable = isEditable
+                        isEditable = isEditable,
+                        isButton = isButton,
+                        fromContentDesc = useDesc
                     )
                 )
             }
         }
 
-        val count = node.childCount
+        val count = runCatching { node.childCount }.getOrDefault(0)
         for (i in 0 until count) {
-            val child = node.getChild(i) ?: continue
-            collectNodes(child, out, depth + 1)
+            val child = runCatching { node.getChild(i) }.getOrNull() ?: continue
+            collectNodes(child, out, visitedCounter, screenWidth, screenHeight, depth + 1)
         }
     }
 }

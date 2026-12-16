@@ -5,8 +5,10 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.os.Bundle
+import android.os.SystemClock
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import com.goutoujunshi.android.data.AppSettings
 import com.goutoujunshi.android.model.ChatSnapshot
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -15,33 +17,53 @@ import kotlinx.coroutines.flow.asStateFlow
 
 /**
  * Accessibility service that detects active mainstream chat apps,
+ * caches the latest valid chat window snapshot with throttling,
  * reads the current chat window on demand, and fills selected replies
  * into the active chat input box without ever auto-sending.
  */
 class ChatAccessibilityService : AccessibilityService() {
 
     private lateinit var settings: AppSettings
+    private var lastPassiveScanElapsedMs: Long = 0L
 
     override fun onServiceConnected() {
         super.onServiceConnected()
-        settings = AppSettings(this)
-        instance = this
-        _isConnected.value = true
+        runCatching {
+            settings = AppSettings(this)
+            instance = this
+            _isConnected.value = true
+            _lastDiagnostic.value = "无障碍服务已连接，等待进入微信/QQ聊天窗口"
+        }
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        val pkg = event?.packageName?.toString() ?: return
-        // Ignore our own overlay / app windows so we keep the last active chat app context
-        if (pkg == applicationContext.packageName || pkg == "com.android.systemui") return
+        runCatching {
+            val pkg = event?.packageName?.toString() ?: return
+            if (pkg == applicationContext.packageName || pkg == "com.android.systemui") return
 
-        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
-            _activePackageName.value = pkg
-            _isInSupportedChatApp.value = settings.isPackageEnabled(pkg)
+            val isSupported = settings.isPackageEnabled(pkg)
+            if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+                _activePackageName.value = pkg
+                _isInSupportedChatApp.value = isSupported
+            }
+
+            // Passively cache the latest valid chat snapshot (throttled to 450ms)
+            // so tapping the floating ball always has fresh messages even if window focus shifts.
+            if (isSupported) {
+                val now = SystemClock.elapsedRealtime()
+                if (now - lastPassiveScanElapsedMs >= 450L) {
+                    lastPassiveScanElapsedMs = now
+                    val output = scanBestChatWindow(preferredPackage = pkg)
+                    if (output != null && output.snapshot.messages.isNotEmpty()) {
+                        _lastSnapshot.value = output.snapshot
+                    }
+                }
+            }
         }
     }
 
     override fun onInterrupt() {
-        // No-op
+        // Keep service alive gracefully
     }
 
     override fun onDestroy() {
@@ -54,20 +76,28 @@ class ChatAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * Capture the current chat window snapshot on demand (only when the user clicks the floating ball).
+     * Capture the current chat window snapshot on demand.
+     * Falls back to the latest cached snapshot (within 45 seconds) if the live window momentarily loses focus.
      */
     fun captureCurrentChat(): ChatSnapshot? {
-        val root = findActiveChatRoot() ?: return null
-        val pkg = root.packageName?.toString() ?: _activePackageName.value
-        val dm = resources.displayMetrics
-        val snapshot = ChatScreenParser.parse(
-            root = root,
-            packageName = pkg,
-            screenWidth = dm.widthPixels,
-            screenHeight = dm.heightPixels
-        )
-        _lastSnapshot.value = snapshot
-        return snapshot
+        return runCatching {
+            val live = scanBestChatWindow(preferredPackage = _activePackageName.value)
+            if (live != null && live.snapshot.messages.isNotEmpty()) {
+                _lastSnapshot.value = live.snapshot
+                return@runCatching live.snapshot
+            }
+
+            val cached = _lastSnapshot.value
+            val isFreshCache = cached != null &&
+                cached.messages.isNotEmpty() &&
+                (System.currentTimeMillis() - cached.capturedAtMillis) <= 45_000L &&
+                (_activePackageName.value.isBlank() || cached.packageName == _activePackageName.value)
+
+            if (isFreshCache) {
+                return@runCatching cached
+            }
+            live?.snapshot ?: cached
+        }.getOrNull()
     }
 
     /**
@@ -75,44 +105,100 @@ class ChatAccessibilityService : AccessibilityService() {
      * Falls back to copying into clipboard if the target app blocks ACTION_SET_TEXT.
      */
     fun fillReplyIntoChatInput(text: String): FillResult {
-        val root = findActiveChatRoot()
-        if (root != null) {
-            val editNode = findBottomEditText(root)
-            if (editNode != null) {
+        val filled = runCatching {
+            val roots = collectCandidateRoots()
+            for (root in roots) {
+                val editNode = findBottomEditText(root) ?: continue
                 val args = Bundle().apply {
                     putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
                 }
-                val ok = editNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
-                if (ok) {
-                    return FillResult.FILLED_DIRECTLY
+                if (editNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
+                    return@runCatching true
                 }
             }
-        }
+            false
+        }.getOrDefault(false)
+
+        if (filled) return FillResult.FILLED_DIRECTLY
         copyToClipboard(this, text)
         return FillResult.COPIED_TO_CLIPBOARD
     }
 
-    private fun findActiveChatRoot(): AccessibilityNodeInfo? {
-        val ownPkg = applicationContext.packageName
-        // Prefer interactive windows belonging to a supported chat app (ignoring our overlay window)
-        val appWindows = windows
-            ?.mapNotNull { it.root }
-            ?.filter { node ->
-                val pkg = node.packageName?.toString().orEmpty()
-                pkg.isNotEmpty() && pkg != ownPkg && pkg != "com.android.systemui"
+    private fun scanBestChatWindow(preferredPackage: String): ChatScreenParser.ParseOutput? {
+        val dm = resources.displayMetrics
+        val roots = collectCandidateRoots()
+        if (roots.isEmpty()) {
+            _lastDiagnostic.value = "未获取到应用窗口根节点（可能系统限制了窗口读取或无障碍未完全就绪）"
+            return null
+        }
+
+        var best: ChatScreenParser.ParseOutput? = null
+        val diagParts = ArrayList<String>()
+
+        for (root in roots) {
+            val pkg = runCatching { root.packageName?.toString().orEmpty() }.getOrDefault("")
+            if (pkg.isEmpty() || pkg == applicationContext.packageName || pkg == "com.android.systemui") {
+                continue
             }
-            .orEmpty()
+            val parsed = ChatScreenParser.parseWithDebug(
+                root = root,
+                packageName = pkg,
+                screenWidth = dm.widthPixels,
+                screenHeight = dm.heightPixels
+            )
+            val listTag = if (parsed.debug.usedListContainer) "列表" else "全屏"
+            diagParts.add("$pkg($listTag,节点=${parsed.debug.totalNodesVisited},文本=${parsed.debug.textNodesFound},气泡=${parsed.debug.messageCount})")
 
-        val supported = appWindows.firstOrNull { node ->
-            settings.isPackageEnabled(node.packageName?.toString().orEmpty())
+            val isBetter = when {
+                best == null -> true
+                parsed.snapshot.messages.size > best.snapshot.messages.size -> true
+                parsed.snapshot.messages.size == best.snapshot.messages.size &&
+                    pkg == preferredPackage &&
+                    best.snapshot.packageName != preferredPackage -> true
+                else -> false
+            }
+            if (isBetter) {
+                best = parsed
+            }
         }
-        if (supported != null) return supported
 
-        val active = rootInActiveWindow
-        if (active != null && active.packageName?.toString() != ownPkg) {
-            return active
+        _lastDiagnostic.value = if (diagParts.isEmpty()) {
+            "未检测到非系统应用窗口"
+        } else {
+            diagParts.joinToString(" | ")
         }
-        return appWindows.firstOrNull()
+        return best
+    }
+
+    private fun collectCandidateRoots(): List<AccessibilityNodeInfo> {
+        val ownPkg = applicationContext.packageName
+        val roots = ArrayList<AccessibilityNodeInfo>()
+
+        val windowList = runCatching { windows }.getOrNull().orEmpty()
+        // Prioritize TYPE_APPLICATION windows belonging to enabled chat apps
+        val appWindows = windowList
+            .filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+            .sortedByDescending { win ->
+                val pkg = runCatching { win.root?.packageName?.toString().orEmpty() }.getOrDefault("")
+                if (settings.isPackageEnabled(pkg)) 1 else 0
+            }
+
+        for (win in appWindows) {
+            val r = runCatching { win.root }.getOrNull() ?: continue
+            val pkg = runCatching { r.packageName?.toString().orEmpty() }.getOrDefault("")
+            if (pkg.isNotEmpty() && pkg != ownPkg && pkg != "com.android.systemui") {
+                roots.add(r)
+            }
+        }
+
+        val active = runCatching { rootInActiveWindow }.getOrNull()
+        if (active != null) {
+            val pkg = runCatching { active.packageName?.toString().orEmpty() }.getOrDefault("")
+            if (pkg.isNotEmpty() && pkg != ownPkg && pkg != "com.android.systemui") {
+                roots.add(active)
+            }
+        }
+        return roots
     }
 
     private fun findBottomEditText(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
@@ -121,7 +207,7 @@ class ChatAccessibilityService : AccessibilityService() {
         if (candidates.isEmpty()) return null
         return candidates.maxByOrNull { node ->
             val rect = android.graphics.Rect()
-            node.getBoundsInScreen(rect)
+            runCatching { node.getBoundsInScreen(rect) }
             rect.bottom
         }
     }
@@ -131,14 +217,17 @@ class ChatAccessibilityService : AccessibilityService() {
         out: MutableList<AccessibilityNodeInfo>,
         depth: Int
     ) {
-        if (depth > 28) return
-        if (!node.isVisibleToUser) return
-        val cls = node.className?.toString().orEmpty()
-        if (node.isEditable || cls.contains("EditText", ignoreCase = true)) {
+        if (depth > 50 || out.size > 20) return
+        val cls = runCatching { node.className?.toString().orEmpty() }.getOrDefault("")
+        val editable = runCatching {
+            node.isEditable || cls.contains("EditText", ignoreCase = true)
+        }.getOrDefault(false)
+        if (editable) {
             out.add(node)
         }
-        for (i in 0 until node.childCount) {
-            val child = node.getChild(i) ?: continue
+        val count = runCatching { node.childCount }.getOrDefault(0)
+        for (i in 0 until count) {
+            val child = runCatching { node.getChild(i) }.getOrNull() ?: continue
             collectEditTexts(child, out, depth + 1)
         }
     }
@@ -164,6 +253,9 @@ class ChatAccessibilityService : AccessibilityService() {
 
         private val _lastSnapshot = MutableStateFlow<ChatSnapshot?>(null)
         val lastSnapshot: StateFlow<ChatSnapshot?> = _lastSnapshot.asStateFlow()
+
+        private val _lastDiagnostic = MutableStateFlow("")
+        val lastDiagnostic: StateFlow<String> = _lastDiagnostic.asStateFlow()
 
         fun copyToClipboard(context: Context, text: String) {
             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager

@@ -5,6 +5,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color
@@ -32,8 +33,10 @@ import com.goutoujunshi.android.R
 import com.goutoujunshi.android.accessibility.ChatAccessibilityService
 import com.goutoujunshi.android.ai.KnowledgePackLoader
 import com.goutoujunshi.android.model.AdvisorResult
+import com.goutoujunshi.android.model.ChatMessage
 import com.goutoujunshi.android.model.ChatSnapshot
 import com.goutoujunshi.android.model.ScenarioMeta
+import com.goutoujunshi.android.model.Speaker
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -265,7 +268,7 @@ class FloatingAdvisorService : Service() {
         currentSnapshot = captured
 
         val dm = resources.displayMetrics
-        val panelHeight = (dm.heightPixels * 0.62f).toInt()
+        val panelHeight = (dm.heightPixels * 0.48f).toInt()
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -301,19 +304,22 @@ class FloatingAdvisorService : Service() {
         titleCol.addView(titleText)
         titleCol.addView(subtitleText)
 
-        val refreshBtn = smallActionChip("重读屏幕", Color.parseColor("#EFE5D8"), Color.parseColor("#5C4433")) {
+        val clipboardBtn = smallActionChip("读剪贴板", Color.parseColor("#EFE5D8"), Color.parseColor("#5C4433")) {
+            analyzeFromClipboard()
+        }
+        val refreshBtn = smallActionChip("重读", Color.parseColor("#EFE5D8"), Color.parseColor("#5C4433")) {
             refreshCaptureAndAnalyze()
         }
         val closeBtn = smallActionChip("收起", Color.parseColor("#E8DDD0"), Color.parseColor("#2D241E")) {
             removePanel()
             updateBubbleVisibility()
-        }.apply {
-            (layoutParams as? LinearLayout.LayoutParams)?.marginStart = dp(6)
         }
 
         headerRow.addView(titleCol)
+        headerRow.addView(clipboardBtn)
+        headerRow.addView(spaceView(dp(5), 1))
         headerRow.addView(refreshBtn)
-        headerRow.addView(spaceView(dp(6), 1))
+        headerRow.addView(spaceView(dp(5), 1))
         headerRow.addView(closeBtn)
         root.addView(headerRow)
 
@@ -387,9 +393,12 @@ class FloatingAdvisorService : Service() {
 
         updateHeaderFromSnapshot(captured)
         if (captured == null) {
-            renderEmptyOrError("无障碍服务未连接，请先在狗头军师 App 首页开启「无障碍权限」。")
+            renderEmptyOrError("无障碍服务未连接，请先在狗头军师 App 首页开启「无障碍权限」和「电池白名单」。")
         } else if (captured.messages.isEmpty()) {
-            renderEmptyOrError("当前页面未识别到聊天气泡。请进入微信/QQ 等具体好友的聊天窗口后再点「重读屏幕」。")
+            val diag = ChatAccessibilityService.lastDiagnostic.value
+            renderEmptyOrError(
+                "当前页面未识别到聊天气泡。请确认已在微信/QQ 具体好友聊天页内，然后点右上角「重读屏幕」。\n\n读屏诊断：$diag"
+            )
         } else if (app.settings.autoAnalyzeOnOpen) {
             triggerAnalysis()
         } else {
@@ -398,7 +407,7 @@ class FloatingAdvisorService : Service() {
     }
 
     private fun refreshCaptureAndAnalyze() {
-        // Temporarily hide panel for 120ms so accessibility reads the underlying chat window cleanly
+        // Temporarily hide panel for 220ms so accessibility reads the underlying chat window cleanly
         panelView?.visibility = View.GONE
         panelView?.postDelayed({
             val captured = ChatAccessibilityService.instance?.captureCurrentChat()
@@ -406,11 +415,37 @@ class FloatingAdvisorService : Service() {
             panelView?.visibility = View.VISIBLE
             updateHeaderFromSnapshot(captured)
             if (captured == null || captured.messages.isEmpty()) {
-                renderEmptyOrError("未识别到聊天气泡，请确认当前处于聊天对话界面。")
+                val diag = ChatAccessibilityService.lastDiagnostic.value
+                renderEmptyOrError("仍未识别到聊天气泡。\n读屏诊断：$diag")
             } else {
                 triggerAnalysis()
             }
-        }, 120)
+        }, 220)
+    }
+
+    private fun analyzeFromClipboard() {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        val text = cm.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString()?.trim().orEmpty()
+        if (text.isEmpty()) {
+            Toast.makeText(this, "剪贴板为空，请先复制对方的消息", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val lines = text.lines().map { it.trim() }.filter { it.isNotEmpty() }.map { line ->
+            when {
+                line.startsWith("我：") || line.startsWith("我:") -> ChatMessage(Speaker.ME, line.drop(2).trim())
+                line.startsWith("对方：") || line.startsWith("对方:") -> ChatMessage(Speaker.OTHER, line.drop(3).trim())
+                else -> ChatMessage(Speaker.OTHER, line)
+            }
+        }
+        val snapshot = ChatSnapshot(
+            packageName = currentSnapshot?.packageName ?: "clipboard",
+            appName = currentSnapshot?.appName ?: "剪贴板",
+            partnerName = currentSnapshot?.partnerName ?: "",
+            messages = lines
+        )
+        currentSnapshot = snapshot
+        updateHeaderFromSnapshot(snapshot)
+        triggerAnalysis()
     }
 
     private fun updateHeaderFromSnapshot(snapshot: ChatSnapshot?) {
@@ -560,7 +595,8 @@ class FloatingAdvisorService : Service() {
             val card = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 background = roundedRect(Color.WHITE, dp(12), Color.parseColor("#E6D5C3"), dp(1))
-                setPadding(dp(12), dp(10), dp(12), dp(10))
+                setPadding(dp(12), dp(9), dp(12), dp(9))
+                setOnClickListener { fillAndCollapse(option.text) }
             }
 
             val topRow = LinearLayout(this).apply {

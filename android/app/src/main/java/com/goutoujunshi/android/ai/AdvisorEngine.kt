@@ -8,6 +8,7 @@ import com.goutoujunshi.android.model.ChatSnapshot
 import com.goutoujunshi.android.model.ReplyOption
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.ConnectionPool
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -22,10 +23,13 @@ class AdvisorEngine(
     private val settings: AppSettings,
     private val memoryStore: MemoryStore
 ) {
+    // Persistent HTTP/2 + keep-alive pool to eliminate repeated TLS handshakes between replies
     private val client = OkHttpClient.Builder()
-        .connectTimeout(20, TimeUnit.SECONDS)
-        .readTimeout(45, TimeUnit.SECONDS)
-        .writeTimeout(20, TimeUnit.SECONDS)
+        .connectionPool(ConnectionPool(5, 5, TimeUnit.MINUTES))
+        .retryOnConnectionFailure(true)
+        .connectTimeout(12, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .writeTimeout(12, TimeUnit.SECONDS)
         .build()
 
     suspend fun analyze(
@@ -39,18 +43,18 @@ class AdvisorEngine(
         val model = settings.modelName.trim()
 
         if (apiKey.isEmpty()) {
-            return@withContext Result.failure(IllegalStateException("请先在「模型设置」中填写 API Key"))
+            return@withContext Result.failure(IllegalStateException("请先在「设置」中填写 API Key"))
         }
         if (baseUrl.isEmpty() || model.isEmpty()) {
-            return@withContext Result.failure(IllegalStateException("请先在「模型设置」中配置接口地址和模型名称"))
+            return@withContext Result.failure(IllegalStateException("请先在「设置」中配置接口地址和模型名称"))
         }
 
         val pack = KnowledgePackLoader.load(context)
         val scenario = pack.scenarios.firstOrNull { it.id == scenarioId } ?: pack.scenarios.first()
         val memoryContext = memoryStore.buildContextForPartner(snapshot.partnerName, explicitContactId)
 
-        val systemPrompt = buildSystemPrompt(pack.corePrompt, scenario.label, scenario.guidance)
-        val userPrompt = buildUserPrompt(snapshot, scenario.label, memoryContext, extraInstruction)
+        val systemPrompt = buildFastSystemPrompt(scenario.label, scenario.guidance)
+        val userPrompt = buildFastUserPrompt(snapshot, scenario.label, memoryContext, extraInstruction)
 
         val endpoint = if (baseUrl.endsWith("/chat/completions")) {
             baseUrl
@@ -60,7 +64,8 @@ class AdvisorEngine(
 
         val payload = JSONObject().apply {
             put("model", model)
-            put("temperature", 0.7)
+            put("temperature", 0.65)
+            put("max_tokens", 360)
             put(
                 "messages",
                 JSONArray().apply {
@@ -81,7 +86,7 @@ class AdvisorEngine(
             client.newCall(request).execute().use { response ->
                 val bodyText = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
-                    val hint = bodyText.take(240).ifBlank { response.message }
+                    val hint = bodyText.take(200).ifBlank { response.message }
                     return@withContext Result.failure(
                         IOException("模型接口返回 HTTP ${response.code}：$hint")
                     )
@@ -105,11 +110,11 @@ class AdvisorEngine(
         val endpoint = if (baseUrl.endsWith("/chat/completions")) baseUrl else "$baseUrl/chat/completions"
         val payload = JSONObject().apply {
             put("model", model)
-            put("max_tokens", 32)
+            put("max_tokens", 16)
             put(
                 "messages",
                 JSONArray().apply {
-                    put(JSONObject().put("role", "user").put("content", "回复“连接成功”四个字即可。"))
+                    put(JSONObject().put("role", "user").put("content", "回复“连接成功”四字。"))
                 }
             )
         }
@@ -120,8 +125,10 @@ class AdvisorEngine(
             .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
             .build()
 
+        val startMs = System.currentTimeMillis()
         try {
             client.newCall(request).execute().use { response ->
+                val elapsed = System.currentTimeMillis() - startMs
                 val bodyText = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
                     return@withContext Result.failure(
@@ -129,74 +136,50 @@ class AdvisorEngine(
                     )
                 }
                 val content = extractAssistantContent(bodyText)
-                Result.success(content.ifBlank { "连接成功" })
+                Result.success("${content.ifBlank { "连接成功" }} (${elapsed}ms)")
             }
         } catch (e: Exception) {
             Result.failure(e)
         }
     }
 
-    private fun buildSystemPrompt(corePrompt: String, scenarioLabel: String, guidance: String): String {
+    /**
+     * Compact, low-latency system prompt retaining SKILL.md principles and safety boundaries
+     * while keeping total input tokens small for 1-2s mobile replies.
+     */
+    private fun buildFastSystemPrompt(scenarioLabel: String, guidance: String): String {
+        val compactGuidance = guidance.take(520)
         return """
-            你是运行在手机悬浮窗里的「狗头军师」AI 恋爱军师，请严格遵守以下核心规则与安全边界：
-            $corePrompt
+            你是手机悬浮窗里的「狗头军师」AI恋爱军师。
+            核心原则：先接住情绪再分清事实，不读心、不油腻、不贬低操控、尊重边界与互惠；每条消息只承载一个主动作，像真人微信/QQ简短口语，可直接发送。
+            场景：$scenarioLabel｜主动度：${settings.proactivePreference}
+            参考要点：$compactGuidance
 
-            当前场景：$scenarioLabel
-            用户主动度偏好：${settings.proactivePreference}
-
-            按需参考指南：
-            $guidance
-
-            输出格式要求（极其重要）：
-            你必须只输出一个合法 JSON 对象，不要包含任何 Markdown 代码块标记或额外解释文字。JSON 字段必须严格如下：
-            {
-              "emotion_grounding": "1-2句情绪落地与当下局势定性",
-              "facts_summary": "一句话区分已知事实与未知/推测，不读心",
-              "primary_recommendation": "首选策略和简短理由",
-              "timing": "建议发送时机（如：现在直接回 / 隔20分钟再回）",
-              "replies": [
-                {"style": "steady", "label": "稳健", "text": "可直接发送的自然口语回复", "intent": "本句主动作"},
-                {"style": "flirt", "label": "会撩/策略", "text": "可直接发送的自然口语回复", "intent": "本句主动作"},
-                {"style": "firm", "label": "强势/边界", "text": "可直接发送的清醒边界回复", "intent": "本句主动作"}
-              ],
-              "follow_up_positive": "对方积极回应时下一步怎么接",
-              "follow_up_ambiguous": "对方含糊/敷衍时怎么处理",
-              "follow_up_no_reply": "对方不回时的观察窗口或停止条件",
-              "suggested_memory_note": "可选，一句话精简事实/假设用于记录进展，无则留空字符串"
-            }
-
-            回复必须像真人微信/QQ打字，简短自然、不油腻、每条只承载一个主动作，可直接发送。
+            只输出纯JSON（不要Markdown代码块），所有说明保持极简（每项≤22字，回复≤35字）：
+            {"emotion_grounding":"1句局势/情绪","facts_summary":"1句事实vs未知","primary_recommendation":"1句首选与理由","timing":"发送时机","replies":[{"style":"steady","label":"稳健","text":"回复1","intent":"动作"},{"style":"flirt","label":"会撩","text":"回复2","intent":"动作"},{"style":"firm","label":"强势","text":"回复3","intent":"动作"}],"follow_up_positive":"积极接法","follow_up_ambiguous":"含糊处理","follow_up_no_reply":"不回止损","suggested_memory_note":""}
         """.trimIndent()
     }
 
-    private fun buildUserPrompt(
+    private fun buildFastUserPrompt(
         snapshot: ChatSnapshot,
         scenarioLabel: String,
         memoryContext: String,
         extraInstruction: String
     ): String {
-        val transcript = snapshot.toFormattedTranscript().ifBlank { "（当前窗口未识别到明显文字气泡）" }
-        val draftLine = if (snapshot.draftInput.isNotBlank()) {
-            "\n用户输入框里已打但未发的草稿：${snapshot.draftInput}"
+        // Only send the latest 10 messages to keep TTFT fast
+        val recentSnapshot = if (snapshot.messages.size > 10) {
+            snapshot.copy(messages = snapshot.messages.takeLast(10))
         } else {
-            ""
+            snapshot
         }
-        val extraLine = if (extraInstruction.isNotBlank()) {
-            "\n用户额外补充要求：$extraInstruction"
-        } else {
-            ""
-        }
+        val transcript = recentSnapshot.toFormattedTranscript().ifBlank { "（无消息）" }
+        val draftLine = if (snapshot.draftInput.isNotBlank()) "\n草稿：${snapshot.draftInput}" else ""
+        val extraLine = if (extraInstruction.isNotBlank()) "\n补充：$extraInstruction" else ""
+        val compactMem = if (memoryContext.startsWith("长期记忆状态：未开启")) "" else "\n$memoryContext"
         return """
-            聊天软件：${snapshot.appName}
-            识别到的对象昵称：${snapshot.partnerName.ifBlank { "未识别" }}
-            当前目标场景：$scenarioLabel
-
-            $memoryContext
-
-            当前聊天窗口最近消息（按屏幕左右位置自动区分「对方」和「我」）：
+            应用：${snapshot.appName}｜对象：${snapshot.partnerName.ifBlank { "对方" }}｜目标：$scenarioLabel$compactMem
+            最近对话：
             $transcript$draftLine$extraLine
-
-            请按严格 JSON 格式给出分析和 3 条可直接发送的回复。
         """.trimIndent()
     }
 

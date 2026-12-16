@@ -20,26 +20,50 @@ object ProviderPresets {
             defaultModel = "deepseek-chat"
         ),
         ProviderPreset(
-            id = "openai",
-            name = "OpenAI",
-            baseUrl = "https://api.openai.com/v1",
-            defaultModel = "gpt-4o-mini"
-        ),
-        ProviderPreset(
-            id = "gemini",
-            name = "Gemini (OpenAI兼容)",
-            baseUrl = "https://generativelanguage.googleapis.com/v1beta/openai",
-            defaultModel = "gemini-2.5-flash"
+            id = "siliconflow",
+            name = "硅基流动",
+            baseUrl = "https://api.siliconflow.cn/v1",
+            defaultModel = "deepseek-ai/DeepSeek-V3"
         ),
         ProviderPreset(
             id = "qwen",
-            name = "通义千问 (DashScope)",
+            name = "通义千问",
             baseUrl = "https://dashscope.aliyuncs.com/compatible-mode/v1",
             defaultModel = "qwen-plus"
         ),
         ProviderPreset(
+            id = "doubao",
+            name = "豆包 (火山方舟)",
+            baseUrl = "https://ark.cn-beijing.volces.com/api/v3",
+            defaultModel = "doubao-1-5-pro-32k-250115"
+        ),
+        ProviderPreset(
+            id = "zhipu",
+            name = "智谱 GLM",
+            baseUrl = "https://open.bigmodel.cn/api/paas/v4",
+            defaultModel = "glm-4-flash"
+        ),
+        ProviderPreset(
+            id = "kimi",
+            name = "Kimi",
+            baseUrl = "https://api.moonshot.cn/v1",
+            defaultModel = "moonshot-v1-8k"
+        ),
+        ProviderPreset(
+            id = "gemini",
+            name = "Gemini",
+            baseUrl = "https://generativelanguage.googleapis.com/v1beta/openai",
+            defaultModel = "gemini-2.5-flash"
+        ),
+        ProviderPreset(
+            id = "openai",
+            name = "OpenAI",
+            baseUrl = "https://api.openai.com/v1",
+            defaultModel = "gpt-4.1-mini"
+        ),
+        ProviderPreset(
             id = "custom",
-            name = "自定义 OpenAI 兼容接口",
+            name = "自定义接口",
             baseUrl = "",
             defaultModel = ""
         )

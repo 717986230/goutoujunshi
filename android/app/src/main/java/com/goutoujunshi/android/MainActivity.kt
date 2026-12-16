@@ -7,6 +7,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
 import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -31,8 +32,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Chat
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.People
@@ -167,7 +168,7 @@ private fun GoutouMainScreen(app: GoutouApplication) {
                 NavigationBarItem(
                     selected = selectedTab == 1,
                     onClick = { selectedTab = 1 },
-                    icon = { Icon(Icons.Default.Chat, contentDescription = "试炼") },
+                    icon = { Icon(Icons.AutoMirrored.Filled.Chat, contentDescription = "试炼") },
                     label = { Text("试炼") }
                 )
                 NavigationBarItem(
@@ -207,12 +208,17 @@ private fun HomeTab(app: GoutouApplication) {
     val accessibilityConnected by ChatAccessibilityService.isConnected.collectAsState()
     val overlayRunning by FloatingAdvisorService.isRunning.collectAsState()
     var canDrawOverlays by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
+    val powerManager = remember { context.getSystemService(Context.POWER_SERVICE) as PowerManager }
+    var ignoringBatteryOpt by remember {
+        mutableStateOf(powerManager.isIgnoringBatteryOptimizations(context.packageName))
+    }
     var alwaysShowBubble by remember { mutableStateOf(app.settings.overlayAlwaysVisible) }
     var autoAnalyze by remember { mutableStateOf(app.settings.autoAnalyzeOnOpen) }
     var enabledPkgs by remember { mutableStateOf(app.settings.enabledPackages) }
 
     LaunchedEffect(overlayRunning, accessibilityConnected) {
         canDrawOverlays = Settings.canDrawOverlays(context)
+        ignoringBatteryOpt = powerManager.isIgnoringBatteryOptimizations(context.packageName)
     }
 
     Column(
@@ -228,7 +234,7 @@ private fun HomeTab(app: GoutouApplication) {
             shape = RoundedCornerShape(16.dp)
         ) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text("1. 开启两项系统权限即可读屏回消息", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                Text("1. 开启权限与防自动关闭（推荐全开）", fontWeight = FontWeight.Bold, fontSize = 15.sp)
 
                 PermissionRow(
                     title = "无障碍服务（读取当前聊天窗口）",
@@ -256,6 +262,42 @@ private fun HomeTab(app: GoutouApplication) {
                     }
                 )
 
+                HorizontalDivider(color = Color(0xFFF0E6DA))
+
+                PermissionRow(
+                    title = "忽略电池优化（防无障碍自动关闭）",
+                    subtitle = if (ignoringBatteryOpt) "已加入白名单，不易被系统杀后台" else "未开启 · 国产手机省电会杀后台导致无障碍关闭",
+                    granted = ignoringBatteryOpt,
+                    buttonLabel = if (ignoringBatteryOpt) "已白名单" else "一键加入",
+                    onClick = {
+                        runCatching {
+                            val intent = Intent(
+                                Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                                Uri.parse("package:${context.packageName}")
+                            )
+                            context.startActivity(intent)
+                        }.onFailure {
+                            context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                        }
+                    }
+                )
+
+                HorizontalDivider(color = Color(0xFFF0E6DA))
+
+                PermissionRow(
+                    title = "允许后台自启动 / 多任务加锁",
+                    subtitle = "在应用详情中打开「自启动 / 省电策略设为无限制」，并在多任务界面下拉锁定本应用",
+                    granted = false,
+                    buttonLabel = "应用详情",
+                    onClick = {
+                        val intent = Intent(
+                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            Uri.parse("package:${context.packageName}")
+                        )
+                        context.startActivity(intent)
+                    }
+                )
+
                 Spacer(modifier = Modifier.height(4.dp))
 
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -263,6 +305,7 @@ private fun HomeTab(app: GoutouApplication) {
                         modifier = Modifier.weight(1f),
                         onClick = {
                             canDrawOverlays = Settings.canDrawOverlays(context)
+                            ignoringBatteryOpt = powerManager.isIgnoringBatteryOptimizations(context.packageName)
                             if (!canDrawOverlays) {
                                 Toast.makeText(context, "请先授予悬浮窗权限", Toast.LENGTH_SHORT).show()
                                 val intent = Intent(
