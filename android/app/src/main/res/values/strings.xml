@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">狗头军师</string>
+    <string name="accessibility_service_label">狗头军师 · 聊天窗口助手</string>
+    <string name="accessibility_service_description">仅在你点击悬浮球时，读取微信、QQ等主流聊天软件当前窗口的对话气泡与输入框，生成三条回复建议并支持一键填入（不会自动发送消息，也不会后台上传聊天记录）。</string>
+</resources>

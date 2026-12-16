@@ -6,3 +6,10 @@ __pycache__/
 
 # The raw research workspace is intentionally not part of the distributable skill.
 /恋爱知识库/
+
+# Android Gradle build outputs
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+

@@ -1,0 +1,6 @@
+<resources>
+    <style name="Theme.Goutoujunshi" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:statusBarColor">#FFFBF8F3</item>
+        <item name="android:windowLightStatusBar">true</item>
+    </style>
+</resources>
