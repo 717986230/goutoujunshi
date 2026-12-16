@@ -65,7 +65,14 @@ class AdvisorEngine(
         val payload = JSONObject().apply {
             put("model", model)
             put("temperature", 0.65)
-            put("max_tokens", 360)
+            put("max_tokens", 1024)
+            // Gemini 2.5 models enable thinking by default, which slows replies and can consume all tokens.
+            // Setting reasoning_effort = "none" on Google's OpenAI-compatible endpoint makes replies ~1s.
+            if (model.contains("gemini-2.5", ignoreCase = true) ||
+                baseUrl.contains("generativelanguage.googleapis.com", ignoreCase = true)
+            ) {
+                put("reasoning_effort", "none")
+            }
             put(
                 "messages",
                 JSONArray().apply {
@@ -93,6 +100,10 @@ class AdvisorEngine(
                     val bodyText = response.body?.string().orEmpty()
                     if (response.isSuccessful) {
                         val content = extractAssistantContent(bodyText)
+                        if (content.isBlank()) {
+                            lastError = IOException("模型返回了空内容，请点下方「立即重试」或切换非思考模型。")
+                            return@use
+                        }
                         val parsed = parseAdvisorJson(content)
                         return@withContext Result.success(parsed)
                     }
@@ -124,7 +135,12 @@ class AdvisorEngine(
         val endpoint = if (baseUrl.endsWith("/chat/completions")) baseUrl else "$baseUrl/chat/completions"
         val payload = JSONObject().apply {
             put("model", model)
-            put("max_tokens", 16)
+            put("max_tokens", 64)
+            if (model.contains("gemini-2.5", ignoreCase = true) ||
+                baseUrl.contains("generativelanguage.googleapis.com", ignoreCase = true)
+            ) {
+                put("reasoning_effort", "none")
+            }
             put(
                 "messages",
                 JSONArray().apply {

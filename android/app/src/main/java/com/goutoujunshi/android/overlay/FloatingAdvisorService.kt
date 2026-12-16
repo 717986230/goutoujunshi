@@ -523,16 +523,22 @@ class FloatingAdvisorService : Service() {
         renderLoading()
 
         analyzeJob = serviceScope.launch {
-            val result = app.advisorEngine.analyze(
-                snapshot = snapshot,
-                scenarioId = selectedScenarioId
-            )
-            result.fold(
-                onSuccess = { renderAdvisorResult(it, snapshot) },
-                onFailure = { err ->
-                    renderEmptyOrError(err.message ?: "请求失败，请检查网络和模型配置")
-                }
-            )
+            try {
+                val result = app.advisorEngine.analyze(
+                    snapshot = snapshot,
+                    scenarioId = selectedScenarioId
+                )
+                result.fold(
+                    onSuccess = { renderAdvisorResult(it, snapshot) },
+                    onFailure = { err ->
+                        renderEmptyOrError(err.message ?: "请求失败，请检查网络和模型配置")
+                    }
+                )
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                renderEmptyOrError("分析异常：${t.message ?: t.javaClass.simpleName}")
+            }
         }
     }
 
