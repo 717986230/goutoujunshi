@@ -82,22 +82,36 @@ class AdvisorEngine(
             .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
             .build()
 
-        try {
-            client.newCall(request).execute().use { response ->
-                val bodyText = response.body?.string().orEmpty()
-                if (!response.isSuccessful) {
-                    val hint = bodyText.take(200).ifBlank { response.message }
-                    return@withContext Result.failure(
-                        IOException("模型接口返回 HTTP ${response.code}：$hint")
-                    )
-                }
-                val content = extractAssistantContent(bodyText)
-                val parsed = parseAdvisorJson(content)
-                Result.success(parsed)
+        var lastError: Exception? = null
+        val retryDelaysMs = longArrayOf(0L, 1000L, 2000L)
+        for (attempt in retryDelaysMs.indices) {
+            if (retryDelaysMs[attempt] > 0L) {
+                kotlinx.coroutines.delay(retryDelaysMs[attempt])
             }
-        } catch (e: Exception) {
-            Result.failure(e)
+            try {
+                client.newCall(request).execute().use { response ->
+                    val bodyText = response.body?.string().orEmpty()
+                    if (response.isSuccessful) {
+                        val content = extractAssistantContent(bodyText)
+                        val parsed = parseAdvisorJson(content)
+                        return@withContext Result.success(parsed)
+                    }
+                    val retryable = response.code == 429 || response.code == 503 || response.code == 502
+                    val hint = bodyText.take(200).ifBlank { response.message }
+                    lastError = if (response.code == 503) {
+                        IOException("模型服务器高峰拥堵 (HTTP 503)，已自动重试仍繁忙，请稍后再试或切换其他模型。\n详情：$hint")
+                    } else {
+                        IOException("模型接口返回 HTTP ${response.code}：$hint")
+                    }
+                    if (!retryable) {
+                        return@withContext Result.failure(lastError!!)
+                    }
+                }
+            } catch (e: Exception) {
+                lastError = e
+            }
         }
+        Result.failure(lastError ?: IOException("请求失败，请检查网络连接"))
     }
 
     suspend fun testConnection(): Result<String> = withContext(Dispatchers.IO) {

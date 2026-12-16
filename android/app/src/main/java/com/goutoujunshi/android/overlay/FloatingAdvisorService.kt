@@ -571,6 +571,13 @@ class FloatingAdvisorService : Service() {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
         }
         box.addView(tv)
+        if (currentSnapshot != null && currentSnapshot!!.messages.isNotEmpty()) {
+            box.addView(spaceView(1, dp(10)))
+            val retryBtn = smallActionChip("立即重试", Color.parseColor("#D96B27"), Color.WHITE) {
+                triggerAnalysis()
+            }
+            box.addView(retryBtn)
+        }
         container.addView(box)
     }
 

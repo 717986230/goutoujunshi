@@ -198,7 +198,8 @@ object ChatScreenParser {
     ): ChatSnapshot = parseWithDebug(root, packageName, screenWidth, screenHeight).snapshot
 
     /**
-     * Find the largest RecyclerView / ListView occupying the central chat region.
+     * Find the largest ON-SCREEN RecyclerView / ListView occupying the central chat region.
+     * Critically skips off-screen sibling tabs (e.g. WeChat LauncherUI's hidden chat-list tab at x < 0).
      */
     private fun findPrimaryChatList(
         root: AccessibilityNodeInfo,
@@ -209,23 +210,35 @@ object ChatScreenParser {
         var bestArea = 0L
 
         fun dfs(node: AccessibilityNodeInfo, depth: Int) {
-            if (depth > 35) return
+            if (depth > 45) return
+            val rect = Rect()
+            val hasBounds = runCatching { node.getBoundsInScreen(rect); true }.getOrDefault(false)
+            // Skip entire subtrees that are completely off-screen (e.g. WeChat's slid-out home tabs)
+            if (hasBounds && rect.width() > 0 && rect.height() > 0) {
+                val completelyOffScreen = rect.right <= 0 ||
+                    rect.left >= screenWidth ||
+                    rect.bottom <= 0 ||
+                    rect.top >= screenHeight
+                if (completelyOffScreen) return
+            }
+
             val cls = runCatching { node.className?.toString().orEmpty() }.getOrDefault("")
             val isList = cls.contains("RecyclerView", ignoreCase = true) ||
                 cls.contains("ListView", ignoreCase = true)
 
-            if (isList) {
-                val rect = Rect()
-                if (runCatching { node.getBoundsInScreen(rect); true }.getOrDefault(false)) {
-                    val w = rect.width().coerceAtLeast(0)
-                    val h = rect.height().coerceAtLeast(0)
-                    // Must be wide (>75% screen) and tall (>28% screen) to be the main chat list
-                    if (w >= screenWidth * 0.75f && h >= screenHeight * 0.28f) {
-                        val area = w.toLong() * h.toLong()
-                        if (area > bestArea) {
-                            bestArea = area
-                            bestNode = node
-                        }
+            if (isList && hasBounds) {
+                val visibleLeft = rect.left.coerceIn(0, screenWidth)
+                val visibleRight = rect.right.coerceIn(0, screenWidth)
+                val visibleTop = rect.top.coerceIn(0, screenHeight)
+                val visibleBottom = rect.bottom.coerceIn(0, screenHeight)
+                val visibleW = (visibleRight - visibleLeft).coerceAtLeast(0)
+                val visibleH = (visibleBottom - visibleTop).coerceAtLeast(0)
+                // Must be visibly on-screen, wide (>70% screen) and tall (>25% screen)
+                if (visibleW >= screenWidth * 0.70f && visibleH >= screenHeight * 0.25f) {
+                    val area = visibleW.toLong() * visibleH.toLong()
+                    if (area >= bestArea) {
+                        bestArea = area
+                        bestNode = node
                     }
                 }
             }
@@ -320,8 +333,18 @@ object ChatScreenParser {
         screenHeight: Int,
         depth: Int
     ) {
-        if (depth > 60 || visitedCounter[0] > 2000 || out.size > 600) return
+        if (depth > 65 || visitedCounter[0] > 8000 || out.size > 800) return
         visitedCounter[0]++
+
+        val rect = Rect()
+        val hasBounds = runCatching { node.getBoundsInScreen(rect); true }.getOrDefault(false)
+        if (hasBounds && rect.width() > 0 && rect.height() > 0) {
+            val completelyOffScreen = rect.right <= 0 ||
+                rect.left >= screenWidth ||
+                rect.bottom <= 0 ||
+                rect.top >= screenHeight
+            if (completelyOffScreen) return
+        }
 
         val className = runCatching { node.className?.toString().orEmpty() }.getOrDefault("")
         val rawText = runCatching { node.text?.toString()?.trim().orEmpty() }.getOrDefault("")
@@ -337,8 +360,6 @@ object ChatScreenParser {
         val candidateText = if (rawText.isNotEmpty()) rawText else if (useDesc) contentDesc else ""
 
         if (candidateText.isNotEmpty() || isEditable) {
-            val rect = Rect()
-            val hasBounds = runCatching { node.getBoundsInScreen(rect); true }.getOrDefault(false)
             val onScreen = hasBounds &&
                 rect.width() > 0 &&
                 rect.height() > 0 &&
